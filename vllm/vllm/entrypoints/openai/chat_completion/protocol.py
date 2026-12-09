@@ -155,6 +155,7 @@ class ChatCompletionStreamResponse(OpenAIBaseModel):
     model: str
     choices: list[ChatCompletionResponseStreamChoice]
     usage: UsageInfo | None = Field(default=None)
+    agent_hint_response: dict[str, Any] | None = None
     # Set only on the final chunk of a stream to mirror non-streaming responses
     # without the per-chunk serialization overhead.
     system_fingerprint: str | None = None
@@ -993,16 +994,46 @@ class ChatCompletionRequest(OpenAIBaseModel):
     def _validate_agent_hint(self) -> "ChatCompletionRequest":
         if self.agent_hint is None:
             return self
-        else:
-            if not self.agent_hint.get("session_id"):
-                logger.warning('session_id is empty, set agent_hint None.')
-                self.agent_hint = None
-                return self
-
-            cm = self.agent_hint.get("context_management")
-            if cm and not cm.get("manage_request") and not cm.get("edits"):
-                cm["edits"] = []
-
+        sid = self.agent_hint.get("session_id")
+        if sid is not None and not isinstance(sid, str):
+            raise ValueError("agent_hint.session_id must be a string")
+        cache_control = self.agent_hint.get("cache_control")
+        if cache_control is not None and not isinstance(cache_control, dict):
+            raise ValueError("agent_hint.cache_control must be an object")
+        cm = self.agent_hint.get("context_management")
+        if cm is not None and not isinstance(cm, dict):
+            raise ValueError("agent_hint.context_management must be an object")
+        if cm and cm.get("manage_request") is not None and not isinstance(
+            cm["manage_request"], bool
+        ):
+            raise ValueError(
+                "agent_hint.context_management.manage_request must be a boolean"
+            )
+        if cm and cm.get("manage_request") and self.n not in (None, 1):
+            raise ValueError("Agent Hint management requires a single operation (n=1)")
+        if cm and cm.get("edits") is not None:
+            if not isinstance(cm["edits"], list):
+                raise ValueError("agent_hint.context_management.edits must be a list")
+            for edit in cm["edits"]:
+                if not isinstance(edit, dict):
+                    raise ValueError("Each Agent Hint edit must be an object")
+                if edit.get("type") == "close_task" and (
+                    not cm.get("manage_request")
+                    or edit.get("target") != "session"
+                    or edit.get("block_start") is not None
+                    or edit.get("block_end") is not None
+                ):
+                    raise ValueError(
+                        "close_task requires manage_request=true, target=session "
+                        "and no block offsets"
+                    )
+        if not self.agent_hint.get("session_id"):
+            if cm and cm.get("manage_request"):
+                raise ValueError("Agent Hint management requires a session_id")
+            logger.warning("Ignoring agent_hint with an empty session_id.")
+            self.agent_hint = None
+        elif cm and not cm.get("manage_request") and not cm.get("edits"):
+            cm["edits"] = []
         return self
 
 

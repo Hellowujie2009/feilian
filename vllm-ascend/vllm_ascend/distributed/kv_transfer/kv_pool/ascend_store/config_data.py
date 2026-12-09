@@ -887,6 +887,7 @@ class ReqMeta:
     original_block_size: list[int] | int | None = None
 
     event_id: int | None = None
+    is_hint_prefetch: bool = False
 
     def __init__(
         self,
@@ -924,6 +925,7 @@ class ReqMeta:
         load_gva_block_offset: int = 0,
         partial_save_gva_per_group: list[int] | None = None,
         partial_load_gva_per_group: list[int] | None = None,
+        is_hint_prefetch: bool = False,
     ) -> None:
         if token_len_chunk is None:
             token_len_chunk = 0 if save_end_token is None else save_end_token
@@ -947,6 +949,7 @@ class ReqMeta:
         self.token_ids = token_ids
         self.original_block_size = original_block_size
         self.event_id = event_id
+        self.is_hint_prefetch = is_hint_prefetch
         self.last_block_gva = last_block_gva
         self.partial_block_index = partial_block_index
         self.starts = starts
@@ -1237,6 +1240,9 @@ class AscendStoreKVConnectorWorkerMetadata(KVConnectorWorkerMetadata):
     completed_events: dict[int, int] = field(default_factory=dict)
     """key: event_id, value: completed worker count"""
 
+    # Standalone prefetch tickets use rank identities so replayed ACKs are harmless.
+    prefetch_results: dict[str, dict[int, bool]] = field(default_factory=dict)
+
     def mark_completed_events(self, event_id: int | None) -> None:
         if event_id is not None:
             self.completed_events[event_id] = 1
@@ -1252,4 +1258,7 @@ class AscendStoreKVConnectorWorkerMetadata(KVConnectorWorkerMetadata):
                 merged[event_id] = other.completed_events[event_id]
             else:
                 merged[event_id] = merged[event_id] + other.completed_events[event_id]
-        return AscendStoreKVConnectorWorkerMetadata(merged)
+        prefetch = {key: ranks.copy() for key, ranks in self.prefetch_results.items()}
+        for key, ranks in other.prefetch_results.items():
+            prefetch.setdefault(key, {}).update(ranks)
+        return AscendStoreKVConnectorWorkerMetadata(merged, prefetch)

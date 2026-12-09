@@ -1,21 +1,19 @@
 # ruff: noqa: E501, G004
-import threading
-import time
-import traceback
-from dataclasses import dataclass
-from typing import Callable
 import os
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass
+from uuid import uuid4
 
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
 from vllm.logger import logger
 from vllm.sampling_params import SamplingParams
+from vllm.v1.core.agent_hint_manager import AgentHintManagerContext
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import BlockHash
 from vllm.v1.request import Request
 
-from vllm_ascend.core.agent_hint.params import get_agent_hint_params
 from vllm_ascend.core.agent_hint.session_event_listener import SessionEventListener
-from vllm.v1.core.agent_hint_manager import AgentHintManagerContext
 
 
 @dataclass
@@ -30,7 +28,7 @@ class SPMConfig:
     # 预取配置
     enable_prefetch: bool = True  # 是否启用主动预取
     prefetch_max_queue_size: int = 16  # 预取队列最大长度
-    prefetch_block_reserve: int = 8  # 为预取保留的空闲 block 数量
+    prefetch_block_reserve: int = 8  # 预取分配后仍为前台请求留出的空闲块
 
 
 @dataclass
@@ -41,9 +39,30 @@ class PrefetchRequest:
     request_id: str  # 关联的请求 ID
     block_hashes: list[BlockHash]  # 需要预取的 block hash 列表
     token_len: int  # 需要预取的 token 数量
-    created_at: float  # 创建时间
-    dest_block_ids: tuple[list[int], ...] | list[int] | list[list[int]] | None  # 待搬入block ids
-    priority: int = 0  # 优先级（0=最高，由 manage_request 触发）
+    request: Request | None = None
+    cancelled: bool = False
+
+
+class _HashOnlyPrefetchRequest(Request):
+    """A ledger for dense block allocation, never submitted for model execution."""
+
+    def __init__(self, transfer: PrefetchRequest) -> None:
+        super().__init__(
+            request_id=transfer.request_id,
+            prompt_token_ids=[],
+            sampling_params=SamplingParams.from_optional(max_tokens=1),
+            pooling_params=None,
+            is_prefetch_req=True,
+            agent_hint={"session_id": transfer.session_id},
+        )
+        self.block_hashes = transfer.block_hashes
+        # Prefix lookup reserves the last position for sampling on real
+        # requests. Add one virtual position so the entire prefix is probed.
+        self.num_prompt_tokens = transfer.token_len + 1
+
+    @property
+    def num_tokens(self) -> int:
+        return self.num_prompt_tokens
 
 
 class PoolingCacheController:
@@ -89,35 +108,24 @@ class SessionKeyTracker:
             return
         with self._lock:
             self._session_hashes[session_id] = block_hashes
-            logger.debug(f"SessionKeyTracker.add_hashes: session_id: {session_id}, block_hashes saved: {block_hashes}")
+            logger.debug("Tracked %d protected hashes for session %s", len(block_hashes), session_id)
 
     def remove_hashes(
         self,
         session_id,
         block_hashes: list[BlockHash],
     ) -> int:
-        removed_nums = 0
+        if not session_id or not block_hashes:
+            return 0
+        expired = set(block_hashes)
         with self._lock:
-            # 异常处理
-            if session_id is None:
-                logger.warning("SessionKeyTracker.remove_hash: session_id cannot be None")
-                return removed_nums
-            if block_hashes is None:
-                logger.warning(f"SessionKeyTracker.remove_hash: invalid block_hashes {block_hashes}")
-                return removed_nums
-            list_hashes = self._session_hashes.get(session_id, [])
-            if not set(block_hashes).issubset(set(list_hashes)):
-                logger.debug(
-                    f"SessionKeyTracker.remove_hash: invalid block_hashes {block_hashes} or invalid session_id: {session_id}"
-                )
-                return removed_nums
-
-            list_hashes = self._session_hashes.pop(session_id, [])
-            removed_nums = len(list_hashes)
-            logger.debug(
-                f"SessionKeyTracker.remove_hash: session_id: {session_id}, block_hashes removed: {list_hashes}"
-            )
-        return removed_nums
+            tracked = self._session_hashes.get(session_id, [])
+            remaining = [h for h in tracked if h not in expired]
+            if remaining:
+                self._session_hashes[session_id] = remaining
+            else:
+                self._session_hashes.pop(session_id, None)
+            return len(tracked) - len(remaining)
 
 
 class KVCacheKeepAliveThread(threading.Thread):
@@ -175,13 +183,13 @@ class SessionAwarePoolingManager(SessionEventListener):
     def __init__(
         self,
         kv_cache_manager: KVCacheManager,
-        add_request: Callable[[Request], None],
+        is_current_prefix: Callable[[str, list[BlockHash]], bool],
         connector: KVConnectorBase_V1 | None = None,
         hash_block_size: int = 0,
         config: SPMConfig | None = None,
     ):
         self.kv_cache_manager = kv_cache_manager
-        self._add_request = add_request
+        self.is_current_prefix = is_current_prefix
         self.connector = connector
         self.config = config or SPMConfig()
 
@@ -195,7 +203,7 @@ class SessionAwarePoolingManager(SessionEventListener):
         self.prefetch_waiting_queue: list[PrefetchRequest] = []
 
         # 进行预取中的队列
-        self.prefetch_running_queue: list[Request] = []
+        self.prefetch_inflight: dict[str, PrefetchRequest] = {}
 
         self.block_size = hash_block_size
 
@@ -238,35 +246,6 @@ class SessionAwarePoolingManager(SessionEventListener):
         """block 移除"""
         return self.key_tracker.remove_hashes(session_id, block_hashes)
 
-    # --- 调度循环集成 ---
-    def _lookup_remote_cache(self, block_hashes: list[BlockHash], token_len: int) -> int:
-        res = self.connector.connector_scheduler.client.lookup(
-            token_len=token_len,
-            block_hashes=block_hashes,
-            kv_cache_group_ids=self.connector.connector_scheduler.kv_cache_group_ids,
-        )
-        return res
-
-    def _submit_prefetch_to_scheduler(self, prefetch_req, matched_tokens):
-        block_ids = prefetch_req.dest_block_ids
-        if not block_ids:
-            hint = get_agent_hint_params(prefetch_req)
-            logger.warning(
-                "Session %s has no allocated blocks, skipping prefetch",
-                hint.session_id if hint else None,
-            )
-            return
-
-        # 通过 KVPoolScheduler 注入 prefetch metadata
-        self.connector.connector_scheduler.add_prefetch_request(prefetch_req, matched_tokens)
-
-    def _get_block_pool_keys(self, block_id: int) -> list[str]:
-        """通过 block_id 查找对应的 PoolKey（需要从 KVCacheManager 获取 block_hash）"""
-        # block_id → block_hash → PoolKey
-        # 这需要在 block 分配时建立映射，或通过 block_pool.blocks[block_id]._block_hash 间接获取
-        # 实现时需要与 KVCacheManager/AscendStoreConnector 协调
-        return []
-
     def on_session_ttl_expired(
         self,
         session_id: str | None = None,
@@ -279,43 +258,31 @@ class SessionAwarePoolingManager(SessionEventListener):
         session_id: str | None = None,
         block_hashes: list[BlockHash] = None,
     ) -> bool:
-        """prefetch 操作时创建预取请求"""
-        if not self.config.enable_prefetch:
-            return True
-        if block_hashes is None:
-            logger.warning("block_hashes can not be None")
-            return True
-        token_len = len(block_hashes) * self.block_size
-        logger.debug(
-            f"calling cb func on_context_management_prefetch with session {session_id} block_hashes {block_hashes} "
-            f"token_len {token_len}"
-        )
-        logger.debug(f"SessionAwarePoolingManager.on_context_management_prefetch: token_len: {token_len}")
-        logger.debug(f"SessionAwarePoolingManager.on_context_management_prefetch: block_hashes: {block_hashes}")
-        logger.debug(
-            f"SessionAwarePoolingManager.on_context_management_prefetch: block_hashes_len: {len(block_hashes)}"
-        )
-        request = PrefetchRequest(
-            session_id=session_id,
-            request_id=f"__prefetch_{session_id}_{time.monotonic():.0f}",
-            block_hashes=block_hashes,
-            token_len=token_len,
-            priority=0,
-            created_at=time.monotonic(),
-            dest_block_ids=None,
-        )
-        if len(self.prefetch_waiting_queue) < self.config.prefetch_max_queue_size:
-            self.prefetch_waiting_queue.append(request)
-            logger.debug(
-                f"SessionAwarePoolingManager.on_context_management_prefetch: prefetch_waiting_queue added PrefetchRequest: {PrefetchRequest}"
-            )
-            return True
-        else:
-            logger.warning(
-                f"prefetch queue is reaching the max queue size {self.config.prefetch_max_queue_size} "
-                f"and failed to add to the queue"
-            )
+        """Acknowledge queue admission. The worker confirms residency separately."""
+        if self.connector is None or not self.config.enable_prefetch or not session_id or not block_hashes:
             return False
+        if not self.connector.connector_scheduler.supports_hint_prefetch(self.block_size):
+            return False
+        if self.kv_cache_manager.enable_kv_cache_events:
+            # This control-plane request only has hashes, not event token IDs.
+            return False
+        token_len = len(block_hashes) * self.block_size
+        if token_len > self.kv_cache_manager.max_model_len:
+            return False
+        if len(self.prefetch_waiting_queue) + len(self.prefetch_inflight) >= self.config.prefetch_max_queue_size:
+            return False
+
+        self.prefetch_waiting_queue.append(
+            PrefetchRequest(session_id, f"__prefetch_{uuid4().hex}", list(block_hashes), token_len)
+        )
+        return True
+
+    def on_cancel_session_prefetch(self, session_id: str) -> None:
+        self.prefetch_waiting_queue = [p for p in self.prefetch_waiting_queue if p.session_id != session_id]
+        # A worker may still be writing. Keep the allocation until its fence.
+        for transfer in self.prefetch_inflight.values():
+            if transfer.session_id == session_id:
+                transfer.cancelled = True
 
     def on_context_management_evict(
             self,
@@ -330,123 +297,65 @@ class SessionAwarePoolingManager(SessionEventListener):
         pass
 
     def process_prefetch_req(self, num_unfinished_requests: int) -> list[tuple[str, list[BlockHash]]]:
-        """处理预取请求，返回 [(session_id, prefetched_block_hashes), ...] 供 SAM 更新 SSM。"""
-        prefetch_results: list[tuple[str, list[BlockHash]]] = []
-        # 处理上一轮次prefetch
-        for i in range(0, len(self.prefetch_running_queue)):
-            free_prefetch_running_req = self.prefetch_running_queue[i]
-            free_hint = get_agent_hint_params(free_prefetch_running_req)
-            logger.info(
-                f"free prefetch request {free_prefetch_running_req.request_id} and session id {free_hint.session_id if free_hint else None}"
-            )
-            self.kv_cache_manager.free(free_prefetch_running_req)
-        self.prefetch_running_queue = []
-
-        # 处理当前轮次prefetch请求
-        process_prefetch_count = 0
-        hash_block_size = self.block_size
-        for i in range(0, len(self.prefetch_waiting_queue)):
+        """Publish successfully received prefixes and start at most one transfer."""
+        if not self.prefetch_inflight and not self.prefetch_waiting_queue:
+            return []
+        pool = self.connector.connector_scheduler
+        ready: list[tuple[str, list[BlockHash]]] = []
+        for transfer_id, success in pool.take_prefetch_results().items():
+            transfer = self.prefetch_inflight.pop(transfer_id)
+            request = transfer.request
+            assert request is not None
             try:
-                tmp_prefetch_req = self.prefetch_waiting_queue[i]
-                process_prefetch_count += 1
+                if success and not transfer.cancelled and self.is_current_prefix(transfer.session_id, transfer.block_hashes):
+                    self.kv_cache_manager.cache_blocks(request, transfer.token_len)
+                    ready.append((transfer.session_id, transfer.block_hashes))
+            finally:
+                self.kv_cache_manager.free(request)
 
-                local_hit_block_hashes = []
-                local_computed_tokens = 0
-                local_computed_block_num = 0
+        if not self.prefetch_waiting_queue:
+            return ready
+        transfer = self.prefetch_waiting_queue.pop(0)
+        if not self.is_current_prefix(transfer.session_id, transfer.block_hashes):
+            return ready
+        request = _HashOnlyPrefetchRequest(transfer)
+        local_blocks, local_tokens, _ = self.kv_cache_manager.get_computed_blocks(request)
+        if local_tokens == transfer.token_len:
+            self.kv_cache_manager.record_local_cache_hit(request, local_blocks)
+            return ready + [(transfer.session_id, transfer.block_hashes)]
+        try:
+            matched = pool.lookup_prefetch(transfer.token_len, transfer.block_hashes, local_tokens)
+        except Exception:
+            logger.exception("KV prefetch lookup failed for %s", transfer.request_id)
+            return ready
+        if matched <= local_tokens or matched > transfer.token_len or matched % self.block_size:
+            return ready
 
-                local_hit_req = Request(
-                    request_id=tmp_prefetch_req.request_id,
-                    agent_hint={"session_id": tmp_prefetch_req.session_id},
-                    prompt_token_ids=[0] * (tmp_prefetch_req.token_len + 1),
-                    sampling_params=SamplingParams.from_optional(),
-                    pooling_params=None,
-                    is_prefetch_req=True,
-                )
-                # 检查当前预取请求HBM命中情况
-                local_hit_req.block_hashes = tmp_prefetch_req.block_hashes
-                local_blocks, local_computed_tokens, _ = self.kv_cache_manager.get_computed_blocks(local_hit_req)
-
-                # 获取本地命中block hash
-                if local_computed_tokens > 0:
-                    local_computed_block_num = int(local_computed_tokens / hash_block_size)
-                    local_hit_block_hashes = tmp_prefetch_req.block_hashes[:local_computed_block_num]
-                logger.info(
-                    f"prefetch req: local hit tokens num {local_computed_tokens} of total {tmp_prefetch_req.token_len}, block num is {local_computed_block_num}"
-                )
-
-                exist_external_block_hash = []
-                total_external_matched_tokens = 0
-                external_matched_block_num = 0
-
-                if local_computed_tokens != tmp_prefetch_req.token_len:
-                    # 查询远端剩余hash存活情况
-                    matched_tokens = self._lookup_remote_cache(
-                        block_hashes=tmp_prefetch_req.block_hashes,
-                        token_len=hash_block_size * len(tmp_prefetch_req.block_hashes),
-                    )
-
-                    if matched_tokens > local_computed_tokens:
-                        total_external_matched_tokens = matched_tokens - local_computed_tokens
-                        external_matched_block_num = int(matched_tokens / hash_block_size)
-                        exist_external_block_hash = tmp_prefetch_req.block_hashes[
-                            local_computed_block_num:external_matched_block_num
-                        ]
-                logger.info(
-                    f"processing prefetch request {tmp_prefetch_req.request_id} session_id {tmp_prefetch_req.session_id} "
-                    f"total_external_matched_tokens {total_external_matched_tokens} local_computed_tokens {local_computed_tokens}"
-                )
-
-                if total_external_matched_tokens + local_computed_tokens > 0:
-                    # HBM/远端有命中，尝试分配KV
-                    tmp_req = Request(
-                        request_id=tmp_prefetch_req.request_id,
-                        agent_hint={"session_id": tmp_prefetch_req.session_id},
-                        prompt_token_ids=[0] * (total_external_matched_tokens + local_computed_tokens),
-                        sampling_params=SamplingParams.from_optional(),
-                        pooling_params=None,
-                        is_prefetch_req=True,
-                    )
-                    local_hit_block_hashes.extend(exist_external_block_hash)
-                    total_hit_block_hashes = local_hit_block_hashes
-                    tmp_req.block_hashes = total_hit_block_hashes
-
-                    new_blocks = self.kv_cache_manager.allocate_slots(
-                        tmp_req,
-                        num_new_tokens=max(total_external_matched_tokens, 1),
-                        num_new_computed_tokens=local_computed_tokens,
-                        new_computed_blocks=local_blocks,
-                    )
-                    if new_blocks:
-                        tmp_prefetch_req.dest_block_ids = self.kv_cache_manager.get_blocks(
-                            tmp_prefetch_req.request_id
-                        ).get_block_ids()
-                        tmp_prefetch_req.token_len = len(total_hit_block_hashes) * hash_block_size
-                        tmp_prefetch_req.vllm_cache_tokens = local_computed_tokens
-                    else:
-                        break
-                    logger.debug(f"new_blocks is {new_blocks} ids {tmp_prefetch_req.dest_block_ids}")
-                    if total_external_matched_tokens > 0:
-                        self._submit_prefetch_to_scheduler(tmp_prefetch_req, total_external_matched_tokens)
-                    prefetch_results.append((tmp_prefetch_req.session_id, total_hit_block_hashes))
-                    self.prefetch_running_queue.append(tmp_req)
-            except Exception as e:
-                logger.error("Prefetch failed for request %s: %s", tmp_prefetch_req.request_id, e)
-                traceback.print_exc()
-        # update prefetch queue
-        self.prefetch_waiting_queue = self.prefetch_waiting_queue[process_prefetch_count:]
-        if num_unfinished_requests == 0 and len(self.prefetch_running_queue) > 0:
-            company_req = Request(
-                request_id="prefetch_company_request",
-                prompt_token_ids=[0] * 1,
-                sampling_params=SamplingParams.from_optional(max_tokens=1),
-                pooling_params=None,
-                is_prefetch_req=True,
-            )
-            self._add_request(company_req)
-            logger.info(
-                f"adding company req for unfinish req {num_unfinished_requests} and prefetch count {len(self.prefetch_running_queue)}"
-            )
-        return prefetch_results
+        # Both extents are absolute prefix positions. The allocation API takes
+        # their difference. Destination blocks stay private until every rank ACKs.
+        blocks = self.kv_cache_manager.allocate_slots(
+            request,
+            num_new_tokens=0,
+            num_external_computed_tokens=matched - local_tokens,
+            num_new_computed_tokens=local_tokens,
+            new_computed_blocks=local_blocks,
+            delay_cache_blocks=True,
+            reserved_blocks=self.config.prefetch_block_reserve,
+        )
+        if blocks is None:
+            return ready
+        try:
+            ids = self.kv_cache_manager.get_block_ids(request.request_id)
+            pool.add_prefetch_request(request.request_id, transfer.block_hashes, ids, local_tokens, matched)
+        except Exception:
+            self.kv_cache_manager.free(request)
+            logger.exception("KV prefetch admission failed for %s", transfer.request_id)
+            return ready
+        transfer.token_len = matched
+        transfer.block_hashes = transfer.block_hashes[:matched // self.block_size]
+        transfer.request = request
+        self.prefetch_inflight[request.request_id] = transfer
+        return ready
 
 
 class MemcacheSessionAwarePoolingManager(SessionAwarePoolingManager):
@@ -454,11 +363,11 @@ class MemcacheSessionAwarePoolingManager(SessionAwarePoolingManager):
 
     def __init__(self,
         kv_cache_manager: KVCacheManager,
-        add_request: Callable[[Request], None],
+        is_current_prefix: Callable[[str, list[BlockHash]], bool],
         connector: KVConnectorBase_V1 | None = None,
         hash_block_size: int | None = None,
         config: SPMConfig | None = None,):
-        super().__init__(kv_cache_manager, add_request, connector, hash_block_size, config)
+        super().__init__(kv_cache_manager, is_current_prefix, connector, hash_block_size, config)
         self.pooling_cache_controller = PoolingCacheController(
             connector=self.connector,
             block_size=self.block_size,
@@ -490,6 +399,7 @@ class MemcacheSessionAwarePoolingManager(SessionAwarePoolingManager):
 
 def create_session_aware_pooling_manager(
     context: AgentHintManagerContext,
+    is_current_prefix: Callable[[str, list[BlockHash]], bool],
 ) -> SessionAwarePoolingManager:
     """Create the spm for the mem pool backend."""
     transfer_config = context.vllm_config.kv_transfer_config
@@ -501,10 +411,10 @@ def create_session_aware_pooling_manager(
     backend = extra_config.get("backend")
     if backend == "mooncake":
         logger.info(f"Init session aware pooling manager for pooling backend {backend}")
-        return SessionAwarePoolingManager(context.kv_cache_manager, context.add_request, context.connector, context.hash_block_size)
+        return SessionAwarePoolingManager(context.kv_cache_manager, is_current_prefix, context.connector, context.hash_block_size)
     elif backend == "memcache":
         logger.info(f"Init session aware pooling manager for pooling backend {backend}")
-        return MemcacheSessionAwarePoolingManager(context.kv_cache_manager, context.add_request, context.connector, context.hash_block_size)
+        return MemcacheSessionAwarePoolingManager(context.kv_cache_manager, is_current_prefix, context.connector, context.hash_block_size)
     else:
         raise ValueError(
             "Agent Hint remote cache management requires kv_connector_extra_config['backend'] "

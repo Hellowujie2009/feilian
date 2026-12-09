@@ -271,6 +271,7 @@ class ProfilingChunkScheduler(Scheduler):
         while req_index < len(self.running) and token_budget > 0 and time_budget > 0:
             # <<< PROFILING CHUNK <<<
             request = self.running[req_index]
+            self.agent_hint_manager.on_request_scheduled(request)
 
             if (
                 request.num_output_placeholders > 0
@@ -460,6 +461,7 @@ class ProfilingChunkScheduler(Scheduler):
                 assert request_queue is not None
 
                 request = request_queue.peek_request()
+                self.agent_hint_manager.on_request_scheduled(request)
                 request_id = request.request_id
 
                 # Try to promote blocked statuses while traversing skipped queue.

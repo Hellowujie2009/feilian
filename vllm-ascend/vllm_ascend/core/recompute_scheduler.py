@@ -194,6 +194,7 @@ class RecomputeScheduler(Scheduler):
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
             request = self.running[req_index]
+            self.agent_hint_manager.on_request_scheduled(request)
 
             if (
                 request.num_output_placeholders > 0
@@ -448,6 +449,7 @@ class RecomputeScheduler(Scheduler):
                 assert request_queue is not None
 
                 request = request_queue.peek_request()
+                self.agent_hint_manager.on_request_scheduled(request)
                 request_id = request.request_id
 
                 # try to promote blocked statuses while traversing skipped queue.

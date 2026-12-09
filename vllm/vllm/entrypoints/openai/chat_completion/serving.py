@@ -597,6 +597,7 @@ class OpenAIServingChat(GenerateBaseServing):
                         not delta_text
                         and not output.token_ids
                         and not previous_num_tokens[i]
+                        and res.agent_hint_response is None
                     ):
                         # Chunked prefill case, don't return empty chunks
                         continue
@@ -729,6 +730,8 @@ class OpenAIServingChat(GenerateBaseServing):
                         choices=[choice_data],
                         model=model_name,
                     )
+                    if res.agent_hint_response is not None:
+                        chunk.agent_hint_response = res.agent_hint_response
                     # Stamp the fingerprint on terminal chunks only (those with
                     # finish_reason set). When ``include_usage`` is on, the
                     # trailing usage chunk below overrides this as the true
@@ -1075,7 +1078,7 @@ class OpenAIServingChat(GenerateBaseServing):
             kv_transfer_params=final_res.kv_transfer_params,
             ec_transfer_params=final_res.ec_transfer_params,
             metrics=per_request_metrics,
-            agent_hint_response=final_res.agent_hint_response if final_res.agent_hint_response else None
+            agent_hint_response=final_res.agent_hint_response,
         )
 
         # Log complete response if output logging is enabled

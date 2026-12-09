@@ -481,12 +481,8 @@ class KVCacheManager:
                 num_external_computed_tokens=num_external_computed_tokens,
             )
 
-            if (
-                num_new_computed_tokens > 0
-                and new_computed_blocks is not None
-                and self._on_block_cache_hit is not None
-            ):
-                self._on_block_cache_hit(request, new_computed_blocks)
+            if num_new_computed_tokens > 0 and new_computed_blocks is not None:
+                self.record_local_cache_hit(request, new_computed_blocks)
 
         new_blocks = self.coordinator.allocate_new_blocks(
             request.request_id,
@@ -512,17 +508,7 @@ class KVCacheManager:
             request.num_tokens,
         )
 
-        newly_cached_blocks, cached_blocks_len_before = self.coordinator.cache_blocks(
-            request, num_tokens_to_cache
-        )
-
-        if self._on_blocks_allocated is not None and any(newly_cached_blocks):
-            self._on_blocks_allocated(
-                request,
-                self.create_kv_cache_blocks(newly_cached_blocks),
-                cached_blocks_len_before,
-            )
-
+        self.cache_blocks(request, num_tokens_to_cache)
         return new_kv_cache_blocks
 
     def free(self, request: Request) -> None:
@@ -717,7 +703,9 @@ class KVCacheManager:
                 that are already cached and tokens to be cached.
         """
         if self.enable_caching:
-            self.coordinator.cache_blocks(request, num_computed_tokens)
+            blocks, starts = self.coordinator.cache_blocks(request, num_computed_tokens)
+            if self._on_blocks_allocated is not None and any(blocks):
+                self._on_blocks_allocated(request, KVCacheBlocks(blocks), starts)
 
     def create_kv_cache_blocks(
         self, blocks: tuple[list[KVCacheBlock], ...]
@@ -780,6 +768,11 @@ class KVCacheManager:
     def new_step_starts(self) -> None:
         """Notify the coordinator that a new step is starting."""
         self.coordinator.new_step_starts()
+
+    def record_local_cache_hit(self, request: Request, blocks: KVCacheBlocks) -> None:
+        """Record session ownership for confirmed hits without pinning cache blocks."""
+        if self._on_block_cache_hit is not None:
+            self._on_block_cache_hit(request, blocks)
 
     def register_session_event_callbacks(
         self,

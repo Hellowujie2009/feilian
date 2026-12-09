@@ -419,7 +419,7 @@ class OnlineRenderer:
                     request=request,
                 )
 
-        if request.agent_hint is not None:
-            engine_input['agent_hint'] = request.agent_hint
+        if (agent_hint := getattr(request, "agent_hint", None)) is not None:
+            engine_input["agent_hint"] = agent_hint
 
         return conversation, [engine_input]

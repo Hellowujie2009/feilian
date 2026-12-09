@@ -39,12 +39,21 @@ class AgentHintManager:
     """
 
     def is_kvc_management_request(self, request: Request) -> bool:
-        return False
+        hint = request.agent_hint
+        context = hint.get("context_management") if hint else None
+        return isinstance(context, dict) and context.get("manage_request") is True
 
     def register_kvc_management_request(
         self, request: Request
     ) -> dict | None:
-        return None
+        if not self.is_kvc_management_request(request):
+            return None
+        hint = request.agent_hint or {}
+        return {
+            "session_id": hint.get("session_id"),
+            "status": "unsupported",
+            "reason": "No Agent Hint backend supports KV cache management.",
+        }
 
     def on_request_added(self, request: Request) -> None:
         pass

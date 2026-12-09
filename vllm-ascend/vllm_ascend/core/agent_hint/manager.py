@@ -23,8 +23,8 @@ from vllm_ascend.core.agent_hint.session_aware_manager import (
     SessionAwareManager,
 )
 from vllm_ascend.core.agent_hint.session_aware_pooling_manager import (
+    SessionAwarePoolingManager,
     create_session_aware_pooling_manager,
-    SessionAwarePoolingManager
 )
 
 if TYPE_CHECKING:
@@ -39,7 +39,9 @@ class AscendAgentHintManager(AgentHintManager):
         self._pooling_manager: SessionAwarePoolingManager | None = None
 
         if context.connector is not None:
-            self._pooling_manager = create_session_aware_pooling_manager(context)
+            self._pooling_manager = create_session_aware_pooling_manager(
+                context, self._session_manager.is_current_prefix
+            )
             self._session_manager.add_event_listener(self._pooling_manager)
             self._pooling_manager.start()
 
@@ -76,7 +78,7 @@ class AscendAgentHintManager(AgentHintManager):
         request._agent_hint_last_hash_count = 0
 
     def on_request_scheduled(self, request: Request) -> None:
-        hint = get_agent_hint_params(request)
+        hint = self._session_manager.request_owner_hint(request)
         if hint is None or not hint.session_id:
             return
         current_count = len(request.block_hashes)
@@ -91,12 +93,14 @@ class AscendAgentHintManager(AgentHintManager):
         self._session_manager.process_prefetch_req(num_unfinished_requests=num_unfinished_requests)
 
     def on_request_finished(self, request: Request) -> None:
-        hint = get_agent_hint_params(request)
+        hint = self._session_manager.request_owner_hint(request)
         session_id = hint.session_id if hint is not None else None
         self._session_manager.on_request_completed(request.request_id, session_id)
 
     def has_pending_work(self) -> bool:
-        return bool(self._pooling_manager and self._pooling_manager.prefetch_waiting_queue)
+        return bool(self._pooling_manager and (
+            self._pooling_manager.prefetch_waiting_queue or self._pooling_manager.prefetch_inflight
+        ))
 
     def shutdown(self) -> None:
         if self._pooling_manager is not None:

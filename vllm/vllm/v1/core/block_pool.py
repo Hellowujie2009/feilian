@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
 from vllm.distributed.kv_events import (
@@ -183,6 +183,12 @@ class BlockPool:
         # Cache for block lookup
         self.cached_block_hash_to_block: BlockHashToBlockMap = BlockHashToBlockMap()
         self.cached_block_hashes_by_block: dict[int, set[BlockHashWithGroupId]] = {}
+        self.on_block_hashes_removed: Callable[
+            [KVCacheBlock, list[BlockHashWithGroupId], KVCacheBlock | None], None
+        ] | None = None
+        self.on_partial_block_cached: Callable[
+            [Request, KVCacheBlock, int, int], None
+        ] | None = None
 
         # To represent a placeholder block with block_id=0.
         # The ref_cnt of null_block is not maintained, needs special care to
@@ -510,6 +516,10 @@ class BlockPool:
             block,
             num_tokens=num_hash_blocks * self.hash_block_size,
         )
+        if self.on_partial_block_cached is not None and not already_cached:
+            self.on_partial_block_cached(
+                request, block, kv_cache_group_id, num_tokens // block_size
+            )
         if self.enable_kv_cache_events and not already_cached:
             parent_hash, block_start = self._get_partial_block_parent_hash_and_start(
                 request, num_tokens
@@ -571,6 +581,7 @@ class BlockPool:
     def _remove_cached_block_hashes(
         self,
         block: KVCacheBlock,
+        replacement: KVCacheBlock | None = None,
     ) -> list[BlockHashWithGroupId]:
         block_hashes: list[BlockHashWithGroupId] = []
         if block.block_hash is not None:
@@ -586,6 +597,8 @@ class BlockPool:
                 is not None
             ):
                 removed_hashes.append(block_hash)
+        if self.on_block_hashes_removed is not None:
+            self.on_block_hashes_removed(block, removed_hashes, replacement)
         block.reset_hash()
         return removed_hashes
 
@@ -640,7 +653,7 @@ class BlockPool:
         assert dst_block.block_hash is None
         assert dst_block.block_id not in self.cached_block_hashes_by_block
         num_tokens = src_block.block_hash_num_tokens
-        for block_hash in self._remove_cached_block_hashes(src_block):
+        for block_hash in self._remove_cached_block_hashes(src_block, dst_block):
             # `num_tokens` only applies to the first (primary) insertion.
             self._insert_block_hash(block_hash, dst_block, num_tokens=num_tokens)
 
@@ -778,11 +791,18 @@ class BlockPool:
 
         # Remove all hashes so that no new blocks will hit.
         self.cached_block_hash_to_block = BlockHashToBlockMap()
-        self.cached_block_hashes_by_block.clear()
 
         # Remove all hashes from all blocks.
         for block in self.blocks:
+            if (
+                self.on_block_hashes_removed is not None
+                and block.block_hash is not None
+            ):
+                keys = [block.block_hash]
+                keys.extend(self.cached_block_hashes_by_block.get(block.block_id, ()))
+                self.on_block_hashes_removed(block, keys, None)
             block.reset_hash()
+        self.cached_block_hashes_by_block.clear()
 
         if self.metrics_collector:
             self.metrics_collector.reset()

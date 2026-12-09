@@ -428,6 +428,35 @@ class EngineCore:
             )
         return metadata
 
+    def process_agent_hint_management_request(
+        self, request: Request
+    ) -> EngineCoreOutput | None:
+        hint = request.agent_hint
+        if not hint:
+            return None
+        try:
+            if not self.scheduler.is_agent_hint_management_request(request):
+                return None
+            response = self.scheduler.register_agent_hint_management_request(request)
+        except (TypeError, ValueError) as exc:
+            context = hint.get("context_management")
+            if (
+                not isinstance(context, dict)
+                or context.get("manage_request") is not True
+            ):
+                raise
+            response = {
+                "session_id": hint.get("session_id"),
+                "status": "invalid",
+                "reason": str(exc),
+            }
+        return EngineCoreOutput(
+            request.request_id,
+            [],
+            finish_reason=FinishReason.STOP,
+            agent_hint_response=response,
+        )
+
     def add_request(self, request: Request, request_wave: int = 0):
         """Add request to the scheduler.
 
@@ -579,6 +608,13 @@ class EngineCore:
         Overridden by the DP engine core; never throttles otherwise."""
         return False
 
+    def _schedule_step(self) -> SchedulerOutput:
+        # Advance connector-only work even when a plugin replaces schedule().
+        manager = getattr(self.scheduler, "agent_hint_manager", None)
+        if manager is not None:
+            manager.on_step(self.scheduler.get_num_unfinished_requests())
+        return self.scheduler.schedule(self._should_throttle_prefills())
+
     def step(self) -> tuple[dict[int, EngineCoreOutputs], bool]:
         """Schedule, execute, and make output.
 
@@ -588,9 +624,9 @@ class EngineCore:
 
         # Check for any requests remaining in the scheduler - unfinished,
         # or finished and not yet removed from the batch.
-        if (not self.scheduler.has_requests()) and (not self.scheduler.has_prefetch_req()):
+        if not self.scheduler.has_requests() and not self.scheduler.has_prefetch_req():
             return {}, False
-        scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+        scheduler_output = self._schedule_step()
         future = self.model_executor.execute_model(scheduler_output, non_block=True)
         grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
         with (
@@ -648,7 +684,7 @@ class EngineCore:
         model_executed = False
         deferred_scheduler_output = None
         if self.scheduler.has_requests() or self.scheduler.has_prefetch_req():
-            scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+            scheduler_output = self._schedule_step()
             with self.log_error_detail(scheduler_output):
                 exec_future = self.model_executor.execute_model(
                     scheduler_output, non_block=True
@@ -1372,36 +1408,6 @@ class EngineCoreProc(EngineCore):
 
         raise SystemExit
 
-    def _is_agent_hint_management_request(
-        self,
-        request_type: EngineCoreRequestType,
-        request: Any,
-    ) -> bool:
-        if request_type != EngineCoreRequestType.ADD:
-            return False
-        req, request_wave = request
-        return bool(req and self.scheduler.is_agent_hint_management_request(req))
-
-    def _process_agent_hint_management_request(
-        self,
-        request_type: EngineCoreRequestType,
-        request: Any,
-    ) -> None:
-        if request_type != EngineCoreRequestType.ADD:
-            return
-        req, request_wave = request
-        agent_hint_response = self.scheduler.register_agent_hint_management_request(req)
-        output_list = [
-            EngineCoreOutput(
-                req.request_id,
-                [1],
-                finish_reason=FinishReason.LENGTH,
-                agent_hint_response=agent_hint_response,
-            )
-        ]
-        outputs = EngineCoreOutputs(engine_index=req.client_index, outputs=output_list)
-        self.output_queue.put_nowait((req.client_index, outputs))
-
     def _process_input_queue(self):
         """Exits when an engine step needs to be performed."""
 
@@ -1419,10 +1425,7 @@ class EngineCoreProc(EngineCore):
             block = self.process_input_queue_block
             try:
                 req = self.input_queue.get(block=block)
-                if self._is_agent_hint_management_request(*req):
-                    self._process_agent_hint_management_request(*req)
-                else:
-                    self._handle_client_request(*req)
+                self._handle_client_request(*req)
             except queue.Empty:
                 break
             if not block:
@@ -1434,10 +1437,7 @@ class EngineCoreProc(EngineCore):
         # Handle any more client requests.
         while not self.input_queue.empty():
             req = self.input_queue.get_nowait()
-            if self._is_agent_hint_management_request(*req):
-                self._process_agent_hint_management_request(*req)
-            else:
-                self._handle_client_request(*req)
+            self._handle_client_request(*req)
 
     def _process_engine_step(self) -> bool:
         """Called only when there are unfinished local requests."""
@@ -1453,7 +1453,9 @@ class EngineCoreProc(EngineCore):
         # If no model execution happened but there is still scheduler work
         # (e.g. WAITING_FOR_REMOTE_KVS or delayed KV connector frees), yield
         # the GIL briefly to allow background transfer threads to make progress.
-        if not model_executed and self.scheduler.has_requests():
+        if not model_executed and (
+            self.scheduler.has_requests() or self.scheduler.has_prefetch_req()
+        ):
             time.sleep(0.001)
 
         return model_executed
@@ -1521,6 +1523,14 @@ class EngineCoreProc(EngineCore):
         elif request_type == EngineCoreRequestType.ADD:
             req, request_wave = request
             if self._reject_add_in_shutdown(req):
+                return
+            if (reply := self.process_agent_hint_management_request(req)) is not None:
+                outputs = EngineCoreOutputs(
+                    engine_index=self.engine_index,
+                    outputs=[reply],
+                    finished_requests={req.request_id},
+                )
+                self.output_queue.put_nowait((req.client_index, outputs))
                 return
             self.add_request(req, request_wave)
         elif request_type == EngineCoreRequestType.ABORT:

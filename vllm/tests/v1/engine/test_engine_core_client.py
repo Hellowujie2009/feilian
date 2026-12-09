@@ -222,6 +222,25 @@ def test_dplb_late_interaction_sticky_routing():
     assert client.reqs_in_flight["doc-req"] == doc_engine
 
 
+def test_dplb_session_affinity_routes_control_to_the_inference_owner():
+    client = object.__new__(DPLBAsyncMPClient)
+    client.client_count = 1
+    client.reqs_in_flight = {}
+    client.core_engines = [b"rank0", b"rank1", b"rank2"]
+    client.lb_engines = [[0, 0], [0, 0], [0, 0]]
+    client.eng_start_index = 1
+    request = make_request(SamplingParams(max_tokens=1))
+    request.agent_hint = {"session_id": "job-3", "routing": "session"}
+    owner = client.get_core_engine_for_request(request)
+    owner_index = client.core_engines.index(owner)
+    client.lb_engines[owner_index][0] = 100
+
+    request.agent_hint["context_management"] = {"manage_request": True}
+    assert client.get_core_engine_for_request(request) == owner
+    request.data_parallel_rank = (owner_index + 1) % 3
+    assert client.get_core_engine_for_request(request) != owner
+
+
 def test_dplb_non_late_interaction_still_uses_lb():
     client = object.__new__(DPLBAsyncMPClient)
     client.client_count = 1

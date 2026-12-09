@@ -4,7 +4,7 @@
 """Ascend Agent Hint free-block eviction policy."""
 
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 from vllm.logger import logger
 from vllm.v1.core.kv_cache_utils import (
@@ -25,7 +25,7 @@ class AgentHintKVCacheBlock(KVCacheBlock):
     # both the old _is_offload_block flag and the dual-counter scheme;
     # design §7.1 decision: compute len() instead of caching a counter,
     # len(set) is O(1) and no set/counter drift is possible).
-    _sessions: set[str] = field(default_factory=set)
+    _sessions: set[str] | None = None
     _ttl_expire_at: float = 0.0
     # Bucket index in zone B (-1 when the block is not in zone B).
     # Set by FreeKVCacheBlockQueue when the block is inserted into a B-zone
@@ -39,11 +39,13 @@ class AgentHintKVCacheBlock(KVCacheBlock):
 
     @property
     def sessions(self) -> set[str]:
+        if self._sessions is None:
+            self._sessions = set()
         return self._sessions
 
     @property
     def num_session_refs(self) -> int:
-        return len(self._sessions)
+        return len(self._sessions) if self._sessions is not None else 0
 
     @property
     def ttl_expire_at(self) -> float:
@@ -76,7 +78,8 @@ class AgentHintKVCacheBlock(KVCacheBlock):
             self._heap_index = heap_index
 
     def reset_session_state(self) -> None:
-        self._sessions.clear()
+        if self._sessions is not None:
+            self._sessions.clear()
         self._ttl_expire_at = 0.0
         self._zone_b_bucket = -1
         self._heap_index = -1
@@ -298,9 +301,8 @@ class AgentHintFreeKVCacheBlockQueue(FreeKVCacheBlockQueue):
         if idx < len(heap):
             heap[idx] = last
             last._heap_index = idx
-            # Restore order — the displaced element may need to move
-            # up or down depending on its TTL vs the removed block's.
-            if last._ttl_expire_at < block._ttl_expire_at:
+            # A metadata change may have overwritten the removed block's TTL.
+            if idx > 0 and last._ttl_expire_at < heap[(idx - 1) // 2]._ttl_expire_at:
                 self._heap_sift_up(idx)
             else:
                 self._heap_sift_down(idx)
@@ -367,25 +369,14 @@ class AgentHintFreeKVCacheBlockQueue(FreeKVCacheBlockQueue):
 
             if block.num_session_refs > 0:
                 self.promote_to_zone_b(block)
-                logger.debug(
-                    f"lazy_scan_zone_c: Promoted expired C-zone block id {block.block_id} "
-                    f"to zone B."
-                    f"block.num_session_refs: {block.num_session_refs}. "
-                    f"block._ttl_expire_at: {block._ttl_expire_at}. "
-                )
+                logger.debug("Moved expired block %d to zone B", block.block_id)
             else:
                 self.promote_to_zone_a(block)
-                logger.debug(
-                    f"lazy_scan_zone_c: Promoted expired C-zone block id {block.block_id} "
-                    f"to zone A."
-                    f"block.num_session_refs: {block.num_session_refs}. "
-                    f"block._ttl_expire_at: {block._ttl_expire_at}. "
-                )
+                logger.debug("Moved expired block %d to zone A", block.block_id)
 
     def popleft(self, check_ttl: bool = True) -> KVCacheBlock:
-        """Pop from zone A first, then zone B, and reduce num_free_blocks by 1.
-        Zone C is not allocatable unless a block's TTL has expired. When A/B are
-        empty, lazily scan C and promote expired blocks to A/B.
+        """Expire due TTLs, then allocate from zone A, B, or C in that order.
+        Live zone C blocks can be reused when all other candidates are exhausted.
 
         Returns:
             The first free block.
@@ -586,6 +577,18 @@ class AgentHintFreeKVCacheBlockQueue(FreeKVCacheBlockQueue):
 
         self.num_free_blocks += 1
 
+    def prepend_n(self, blocks: list[KVCacheBlock]) -> None:
+        """Return hashless blocks at the front of zone A."""
+        if not blocks:
+            return
+        # A recycled slot can be freed before its new contents acquire a hash.
+        # Its previous owners and deadline no longer protect reusable KV.
+        for block in blocks:
+            block.reset_session_state()
+        super().prepend_n(blocks)
+        if self.zone1_end is None:
+            self.zone1_end = blocks[-1]
+
     def append_n(self, blocks: list[KVCacheBlock]) -> None:
         """Put a list of blocks back into the free list
 
@@ -728,9 +731,8 @@ class AgentHintFreeKVCacheBlockQueue(FreeKVCacheBlockQueue):
         self._update_zone2_end()
 
         logger.debug(
-            f"promote_to_zone_b: Promoting block id {block.block_id} to zone B."
-            f"block.num_session_refs: {block.num_session_refs}. "
-            f"block._ttl_expire_at: {block._ttl_expire_at}. "
+            "Moved block %d to zone B (owners=%d, deadline=%s)",
+            block.block_id, block.num_session_refs, block.ttl_expire_at,
         )
 
     def promote_to_zone_c(self, block: KVCacheBlock) -> None:
@@ -792,9 +794,8 @@ class AgentHintFreeKVCacheBlockQueue(FreeKVCacheBlockQueue):
         self.zone_c_end = block
 
         logger.debug(
-            f"promote_to_zone_c: Promoting block id {block.block_id} to zone C."
-            f"block.num_session_refs: {block.num_session_refs}. "
-            f"block._ttl_expire_at: {block._ttl_expire_at}. "
+            "Moved block %d to zone C (owners=%d, deadline=%s)",
+            block.block_id, block.num_session_refs, block.ttl_expire_at,
         )
 
     def on_block_meta_changed(self, block: KVCacheBlock) -> None:
@@ -803,7 +804,7 @@ class AgentHintFreeKVCacheBlockQueue(FreeKVCacheBlockQueue):
             return  # block 被活跃请求使用，不在 free queue 中
 
         if block.is_ephemeral:
-            # C区：ephemeral 保护中，不可分配
+            # C区：仍在保护期，最后分配。
             self.promote_to_zone_c(block)
         elif block.num_session_refs > 0:
             # B区：无 ephemeral 保护，但当前 session 引用或

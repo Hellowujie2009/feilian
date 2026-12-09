@@ -147,6 +147,7 @@ class KVPoolWorker:
         self.use_layerwise = use_layerwise
         self.kv_role = vllm_config.kv_transfer_config.kv_role
         self.load_async = extra_config.get("load_async", False)
+        self._prefetch_results: dict[str, dict[int, bool]] = {}
         self._invalid_block_ids: set[int] = set()
         self._invalid_block_ids_lock = threading.Lock()
         self.consumer_is_to_put = extra_config.get("consumer_is_to_put", False)
@@ -580,6 +581,7 @@ class KVPoolWorker:
                     ready_event,
                     invalid_block_ids=self._invalid_block_ids,
                     invalid_block_ids_lock=self._invalid_block_ids_lock,
+                    read_hint_prefetch=self._read_hint_prefetch,
                 )
                 self.kv_recv_thread.start()
                 ready_event.wait()
@@ -929,6 +931,10 @@ class KVPoolWorker:
                 )
                 continue
 
+            if getattr(request, "is_hint_prefetch", False) is True:
+                self._read_hint_prefetch(request)
+                continue
+
             addr_list = []
             size_list = []
             key_list = []
@@ -1023,6 +1029,33 @@ class KVPoolWorker:
                 load_group_ids,
                 len(key_list_c),
             )
+
+    def _read_hint_prefetch(self, request: ReqMeta) -> None:
+        """Read a validated dense group and fence its pages on every outcome."""
+        success = False
+        try:
+            spec = request.load_spec
+            assert spec is not None
+            end_token = spec.kvpool_cached_tokens
+            block_ids = request.block_ids_by_group[0]
+            expected_pages = (end_token - spec.vllm_cached_tokens) // self.grouped_block_size[0]
+            keys, addresses, sizes = [], [], []
+            for start, end, key, _, block_id in self.token_database.process_token_key_strings_with_block_ids(
+                end_token, request.block_hashes, block_ids, spec.vllm_cached_tokens, kv_cache_group_id=0,
+            ):
+                addr, size, _ = self.token_database.prepare_value(
+                    start, end, block_ids, kv_cache_group_id=0, block_id=block_id
+                )
+                keys.append(key)
+                addresses.append(addr)
+                sizes.append(size)
+            if expected_pages > 0 and len(keys) == expected_pages:
+                result = self.m_store.get(keys, addresses, sizes)
+                success = result is not None and len(result) == len(keys) and all(r == 0 for r in result)
+        except Exception:
+            logger.exception("KV prefetch read failed for %s", request.req_id)
+        with self._invalid_block_ids_lock:
+            self._prefetch_results[request.req_id] = {self.tp_rank: success}
 
     def _process_save_for_layer_batch(
         self,
@@ -2506,10 +2539,14 @@ class KVPoolWorker:
         return []
 
     def build_connector_worker_meta(self) -> AscendStoreKVConnectorWorkerMetadata | None:
+        completed = {}
         if self.use_mamba and isinstance(self.kv_send_thread, KVCacheStoreSendingThread):
-            if ce := self.kv_send_thread.get_completed_events():
-                return AscendStoreKVConnectorWorkerMetadata(ce)
-        return None
+            completed = self.kv_send_thread.get_completed_events() or {}
+        if not completed and not self._prefetch_results:
+            return None
+        with self._invalid_block_ids_lock:
+            prefetch, self._prefetch_results = self._prefetch_results, {}
+        return AscendStoreKVConnectorWorkerMetadata(completed, prefetch)
 
     def remove(
         self,
@@ -2582,7 +2619,7 @@ class KVPoolWorker:
             remove_fn = getattr(self.m_store, "remove", None)
             if remove_fn is not None:
                 res = remove_fn(keys, lazy)
-                logger.debug(f"KVPoolWorker.remove: nums of block hash: {len(block_hashes)}, results: {res}")
+                logger.debug("KVPoolWorker.remove: %d block hashes, results: %s", len(block_hashes), res)
             return
         except Exception as e:
             logger.error("Failed to remove KV pool keys: %s", e)

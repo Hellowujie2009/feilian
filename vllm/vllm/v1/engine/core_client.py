@@ -6,6 +6,7 @@ import queue
 import sys
 import uuid
 import weakref
+import zlib
 from abc import ABC, abstractmethod
 from collections import defaultdict, deque
 from collections.abc import Awaitable, Callable, Sequence
@@ -36,6 +37,7 @@ from vllm.utils.network_utils import (
 from vllm.v1.engine import (
     EEP_NOTIFICATION_CALL_ID,
     EEPNotificationType,
+    EngineCoreOutput,
     EngineCoreOutputs,
     EngineCoreReadyResponse,
     EngineCoreRequest,
@@ -285,18 +287,43 @@ class InprocClient(EngineCoreClient):
 
     def __init__(self, *args, **kwargs):
         self.engine_core = EngineCore(*args, **kwargs)
+        self._management_replies: list[EngineCoreOutput] = []
 
     def get_output(self) -> EngineCoreOutputs:
+        core = self.engine_core
+        if (
+            self._management_replies
+            and core.vllm_config.parallel_config.data_parallel_size > 1
+            and not core.scheduler.has_requests()
+            and not core.scheduler.has_prefetch_req()
+            and not core.batch_queue
+        ):
+            # LLMEngine counts outstanding replies as local work. An idle
+            # control-only rank must still join its peers' model collective.
+            core.execute_dummy_batch()
         outputs, model_executed = self.engine_core.step_fn()
         self.engine_core.post_step(model_executed=model_executed)
-        return outputs and outputs.get(0) or EngineCoreOutputs()
+        result = outputs and outputs.get(0) or EngineCoreOutputs()
+        if self._management_replies:
+            result.outputs.extend(self._management_replies)
+            if result.finished_requests is None:
+                result.finished_requests = set()
+            result.finished_requests.update(
+                reply.request_id for reply in self._management_replies
+            )
+            self._management_replies.clear()
+        return result
 
     def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
         return self.engine_core.get_supported_tasks()
 
     def add_request(self, request: EngineCoreRequest) -> None:
         req, request_wave = self.engine_core.preprocess_add_request(request)
-        self.engine_core.add_request(req, request_wave)
+        reply = self.engine_core.process_agent_hint_management_request(req)
+        if reply is not None:
+            self._management_replies.append(reply)
+        else:
+            self.engine_core.add_request(req, request_wave)
 
     def abort_requests(self, request_ids: list[str]) -> None:
         if len(request_ids) > 0:
@@ -1412,11 +1439,20 @@ class DPLBAsyncMPClient(DPAsyncMPClient):
 
     def get_core_engine_for_request(self, request: EngineCoreRequest) -> EngineIdentity:
         # Engines are in rank order.
-        if (eng_index := request.data_parallel_rank) is None and (
-            eng_index := get_late_interaction_engine_index(
+        eng_index = request.data_parallel_rank
+        if eng_index is None:
+            eng_index = get_late_interaction_engine_index(
                 request.pooling_params, len(self.core_engines)
             )
-        ) is None:
+        hint = request.agent_hint
+        if eng_index is None and hint and hint.get("routing") == "session":
+            sid = hint.get("session_id")
+            if isinstance(sid, str) and sid:
+                # Each API process must select the same owner for inference
+                # and control requests throughout a fixed DP topology.
+                eng_index = zlib.crc32(sid.encode("utf-8")) % len(self.core_engines)
+                self.lb_engines[eng_index][0] += self.client_count
+        if eng_index is None:
             current_counts = self.lb_engines
             # TODO use P2C alg for larger DP sizes
             num_engines = len(current_counts)

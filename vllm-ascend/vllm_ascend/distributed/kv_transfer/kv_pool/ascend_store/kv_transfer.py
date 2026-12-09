@@ -906,6 +906,7 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         invalid_block_ids: set[int] | None = None,
         invalid_block_ids_lock: threading.Lock | None = None,
         worker: Any = None,
+        read_hint_prefetch: Callable[[ReqMeta], None] | None = None,
     ):
         super().__init__(
             m_store,
@@ -920,9 +921,14 @@ class KVCacheStoreRecvingThread(KVTransferThread):
         self._invalid_block_ids = invalid_block_ids if invalid_block_ids is not None else set()
         self._invalid_block_ids_lock = invalid_block_ids_lock or threading.Lock()
         self.worker = worker
+        self.read_hint_prefetch = read_hint_prefetch
 
     def _handle_request(self, req_meta: ReqMeta):
         try:
+            if getattr(req_meta, "is_hint_prefetch", False) is True:
+                assert self.read_hint_prefetch is not None
+                self.read_hint_prefetch(req_meta)
+                return
             load_spec = req_meta.load_spec
             req_id = req_meta.req_id
             if load_spec is None:

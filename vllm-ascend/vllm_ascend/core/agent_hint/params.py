@@ -1,12 +1,11 @@
-import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
-from collections.abc import Mapping
 
 
 @dataclass
 class ContextManagementEditsParams:  # 上下文编辑
-    type: Literal["offload", "prefetch", "evict"] = "offload"
+    type: Literal["offload", "prefetch", "evict", "close_task"] = "offload"
     start: int | None = None  # 起始 message index（pymotor 侧语义）
     end: int | None = None  # 结束 message index（pymotor 侧语义）
     target: Literal["session", "messages", "tools"] = "messages"

@@ -17,6 +17,7 @@ from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
     MambaSpec,
+    MLAAttentionSpec,
     SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
@@ -25,10 +26,6 @@ from vllm.v1.request import Request
 from vllm.v1.serial_utils import MsgpackEncoder
 
 from vllm_ascend import envs as ascend_envs
-from vllm_ascend.core.agent_hint.session_aware_pooling_manager import (
-    PrefetchRequest,
-)
-
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.backend import (
     backend_map,
 )
@@ -54,7 +51,6 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.layerwise_cache_la
     get_gva_layerwise_config,
     get_layerwise_kv_cache_specs,
 )
-
 
 RPC_OP_LOOKUP = b"L"
 RPC_OP_REMOVE = b"R"
@@ -152,6 +148,8 @@ class KVPoolScheduler:
         self._unfinished_requests: dict[str, tuple[Request, list[list[int]]]] = {}
         self._unfinished_request_ids: set[str] = set()
         self._prefetch_req_metas: list[ReqMeta] = []
+        self._prefetch_rank_results: dict[str, dict[int, bool]] = {}
+        self._finished_prefetch: dict[str, bool] = {}
         self._loading_req_ids: set[str] = set()
         self._delayed_free_req_ids: set[str] = set()
 
@@ -973,33 +971,75 @@ class KVPoolScheduler:
             hash_block_size=self.hash_block_size,
         )
 
-    def add_prefetch_request(self, prefetch_req: PrefetchRequest, matched_tokens: int) -> None:
-        """由 SPM 调用，添加 prefetch 请求的元数据"""
-        block_ids = prefetch_req.dest_block_ids
-        load_spec = LoadSpec(
-            vllm_cached_tokens=prefetch_req.vllm_cache_tokens,
-            kvpool_cached_tokens=matched_tokens,
-            can_load=True,
-            token_len=prefetch_req.token_len,
+    def supports_hint_prefetch(self, hash_block_size: int) -> bool:
+        """Check that a hash-only request identifies every dense destination page."""
+        if self.kv_cache_config is None or len(self.kv_cache_config.kv_cache_groups) != 1:
+            return False
+        ec = self.vllm_config.ec_transfer_config
+        if ec is not None and not ec.is_ec_consumer:
+            # Encoder-only execution returns before the zero-token KV transfer.
+            return False
+        spec = self.kv_cache_config.kv_cache_groups[0].kv_cache_spec
+        # A single group may wrap dense layers with different hidden sizes.
+        # Check every member so sparse/partial layouts cannot enter this path.
+        specs = spec.kv_cache_specs.values() if isinstance(spec, UniformTypeKVCacheSpecs) else (spec,)
+        return (
+            bool(specs)
+            and all(
+                type(layer) in (FullAttentionSpec, MLAAttentionSpec)
+                and not layer.non_causal
+                and layer.sliding_window is None
+                and layer.attention_chunk_size is None
+                and layer.block_size == hash_block_size
+                for layer in specs
+            )
+            and not self.use_layerwise
+            and not self.use_compress
+            and not self.tp_mismatch
+            and not self.use_eagle
+            and (self.kv_role != "kv_consumer" or self.consumer_is_to_load)
+            and self.pp_size == self.pcp_size == self.dcp_size == 1
+            and (
+                self.tp_size == 1
+                or self.vllm_config.parallel_config.distributed_executor_backend != "external_launcher"
+            )
+            and self.hash_block_size == hash_block_size == self.cache_transfer_granularity
         )
-        num_tokens_to_compute = prefetch_req.token_len
-        request_tracker = RequestTracker(
-            req_id=prefetch_req.request_id,
-            token_len=num_tokens_to_compute,
-            allocated_block_ids_by_group=normalize_block_ids_by_group(block_ids),
-            num_saved_tokens=0,
+
+    def lookup_prefetch(self, token_len: int, hashes: list[BlockHash], local_tokens: int) -> int:
+        if self.client is None:
+            self.client = LookupKeyClient(self.vllm_config)
+        return self.client.lookup(token_len, hashes, self.kv_cache_group_ids, hbm_hit_tokens=local_tokens)
+
+    def add_prefetch_request(
+        self,
+        request_id: str,
+        hashes: list[BlockHash],
+        block_ids: tuple[list[int], ...],
+        local_tokens: int,
+        matched_tokens: int,
+    ) -> None:
+        meta = ReqMeta(
+            req_id=request_id,
+            token_len_chunk=matched_tokens,
+            block_ids_by_group=normalize_block_ids_by_group(block_ids),
+            can_save=False,
+            block_hashes=hashes[:matched_tokens // self.hash_block_size],
+            load_spec=LoadSpec(
+                vllm_cached_tokens=local_tokens,
+                kvpool_cached_tokens=matched_tokens,
+                can_load=True,
+                token_len=matched_tokens,
+            ),
+            kv_cache_group_ids=self.kv_cache_group_ids,
+            is_hint_prefetch=True,
         )
-        req_meta = ReqMeta.from_request_tracker(
-            request_tracker,
-            self.cache_transfer_granularity,
-            load_spec=load_spec,
-            skip_save=True,  # prefetch 不保存
-            block_hashes=prefetch_req.block_hashes,
-            discard_partial_chunks=self._discard_partial_chunks,
-            kv_cache_group_families=self.kv_cache_group_families,
-        )
-        if req_meta is not None:
-            self._prefetch_req_metas.append(req_meta)
+        self._prefetch_rank_results[request_id] = {}
+        self._prefetch_req_metas.append(meta)
+
+    def take_prefetch_results(self) -> dict[str, bool]:
+        results, self._finished_prefetch = self._finished_prefetch, {}
+        return results
 
     def build_connector_meta(self, scheduler_output: SchedulerOutput) -> KVConnectorMetadata:
         """Attach the connector metadata to the request object.
@@ -1114,7 +1154,17 @@ class KVPoolScheduler:
         hand the connector_output, free non-null mamba blocks and so on.
         """
         meta = connector_output.kv_connector_worker_meta
-        if not isinstance(meta, AscendStoreKVConnectorWorkerMetadata) or self._block_pool is None:
+        if not isinstance(meta, AscendStoreKVConnectorWorkerMetadata):
+            return
+        for ticket, acknowledgments in meta.prefetch_results.items():
+            pending = self._prefetch_rank_results.get(ticket)
+            if pending is None:
+                continue
+            pending.update(acknowledgments)
+            if len(pending) == self.tp_size:
+                self._finished_prefetch[ticket] = all(pending.values())
+                del self._prefetch_rank_results[ticket]
+        if self._block_pool is None:
             return
 
         for event_id, count in meta.completed_events.items():

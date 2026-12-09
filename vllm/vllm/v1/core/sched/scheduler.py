@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
+import logging
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
@@ -491,7 +492,6 @@ class Scheduler(SchedulerInterface):
 
         # First, schedule the RUNNING requests.
         req_index = 0
-        self.agent_hint_manager.on_step(self.get_num_unfinished_requests())
 
         while req_index < len(self.running) and token_budget > 0:
             request = self.running[req_index]
